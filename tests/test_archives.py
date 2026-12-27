@@ -76,6 +76,22 @@ def patch_zip_method(data: bytes, target_name: str, new_method: int) -> bytes:
     return bytes(raw)
 
 
+def zip_entry_data_offset(data: bytes, target_name: str) -> int:
+    """Return the file offset of the compressed payload of a ZIP entry."""
+
+    name_b = target_name.encode("utf-8")
+    pos = 0
+    while True:
+        pos = data.find(b"PK\x03\x04", pos)
+        if pos < 0:
+            raise ValueError("ZIP entry not found: %s" % target_name)
+        fname_len, extra_len = struct.unpack_from("<HH", data, pos + 26)
+        if data[pos + 30 : pos + 30 + fname_len] == name_b:
+            return pos + 30 + fname_len + extra_len
+        csize = struct.unpack_from("<I", data, pos + 18)[0]
+        pos += 30 + fname_len + extra_len + csize
+
+
 def patch_zip_encrypted(data: bytes, target_name: str) -> bytes:
     raw = bytearray(data)
     name_b = target_name.encode("utf-8")
@@ -336,6 +352,38 @@ class ZipExtractionTests(TempDirTestCase):
         self.assertEqual(report3["files"], [])
         self.assertTrue(any("encrypted" in w for w in f3["warnings"]))
 
+    def test_zip_codec_corruption_is_classified_and_does_not_poison_later_findings(self) -> None:
+        cases = [
+            # (label, method, payload multiplier, flip offsets inside compressed data)
+            ("bzip2", zipfile.ZIP_BZIP2, 200, (1, 2, 3)),
+            ("lzma", zipfile.ZIP_LZMA, 300, (4,)),
+        ]
+        for label, method, repeat, flips in cases:
+            with self.subTest(codec=label):
+                payload = b"compressible payload for codec corruption " * repeat
+                archive = bytearray(h.make_zip({"bad.bin": payload}, compression=method))
+                data_offset = zip_entry_data_offset(bytes(archive), "bad.bin")
+                for flip in flips:
+                    archive[data_offset + flip] ^= 0xFF
+                following = b"valid gzip after corrupt ZIP"
+                dump = bytes(archive) + b"---SEPARATOR---" + h.make_gzip(following)
+                report = self.extract(dump, name="corrupt_%s_plus_gzip.bin" % label)
+                out = self.root / ("out_%d" % self._counter)
+                self.assertEqual([f["type"] for f in report["findings"]], ["zip", "gzip"])
+                zip_f, gzip_f = report["findings"]
+                self.assertEqual(zip_f["status"], "error", zip_f["reason"])
+                self.assertEqual(zip_f["error_code"], "corrupt", zip_f["reason"])
+                self.assertNotIn("internal", zip_f["reason"].lower())
+                self.assertEqual(zip_f["files_written"], 0)
+                self.assertEqual(gzip_f["status"], "extracted", gzip_f["reason"])
+                self.assertEqual(gzip_f["error_code"], "")
+                self.assertEqual(gzip_f["files_written"], 1)
+                self.assertIsNone(report["summary"]["io_error"])
+                self.assertEqual(report["summary"]["files_written"], 1)
+                self.assertEqual((out / report["files"][0]["output_path"]).read_bytes(), following)
+                self.assertFalse(any("_zip_" in e["output_path"] for e in report["files"]))
+                self.assert_no_temp_files()
+
     def test_zip_truncated_and_bad_crc(self) -> None:
         payload = b"ZIP payload that is long enough to cut " * 200
         archive = h.make_zip({"data.bin": payload})
@@ -343,10 +391,28 @@ class ZipExtractionTests(TempDirTestCase):
             with self.subTest(cut=cut):
                 report = self.extract(archive[:cut], name="cut_%d.bin" % cut)
                 out = self.root / ("out_%d" % self._counter)
+                self.assertEqual(len(report["findings"]), 1)
                 finding = report["findings"][0]
                 self.assertEqual(finding["status"], "truncated", finding["reason"])
                 self.assertEqual(report["files"], [])
                 self.assertFalse(any(p.is_file() for p in out.rglob("*")))
+                self.assert_no_temp_files()
+
+        # A truncated multi-entry archive must not produce one sibling finding
+        # per local header; all interior local headers belong to the first ZIP.
+        multi = h.make_zip(
+            {"a.bin": b"A" * 4000, "b.bin": b"B" * 4000, "c.bin": b"C" * 4000}
+        )
+        for cut in (len(multi) // 2, int(len(multi) * 0.8)):
+            with self.subTest(multi_cut=cut):
+                report_m = self.extract(multi[:cut], name="multi_cut_%d.bin" % cut)
+                self.assertGreater(multi[:cut].count(b"PK\x03\x04"), 1)
+                self.assertEqual(len(report_m["findings"]), 1, report_m["findings"])
+                fm = report_m["findings"][0]
+                self.assertEqual(fm["type"], "zip")
+                self.assertEqual(fm["offset"], 0)
+                self.assertEqual(fm["status"], "truncated", fm["reason"])
+                self.assertEqual(report_m["files"], [])
                 self.assert_no_temp_files()
 
         stored = bytearray(h.make_zip({"data.bin": b"CRC-sensitive payload bytes"}, compression=zipfile.ZIP_STORED))
@@ -539,6 +605,34 @@ class TarExtractionTests(TempDirTestCase):
         self.assertEqual(finding["status"], "truncated", finding["reason"])
         self.assertEqual(finding["files_written"], 1)
         self.assertEqual((out / report["files"][0]["output_path"]).read_bytes(), b"hello world")
+        self.assert_no_temp_files()
+
+    def test_tar_without_end_markers_followed_by_junk_and_gzip(self) -> None:
+        raw = h.make_tar({"first.bin": b"F" * 1000, "second.bin": b"S" * 2000})
+        members_end = 512 + 1024 + 512 + 2048  # headers + padded data, no zero blocks
+        self.assertTrue(raw[members_end : members_end + 1024] == b"\x00" * 1024)
+        following = b"gzip after a tar without end markers"
+        dump = raw[:members_end] + b"XYZ" * 400 + h.make_gzip(following)
+        report = self.extract(dump, name="tar_no_end_tail_gzip.bin")
+        out = self.root / ("out_%d" % self._counter)
+        self.assertEqual([f["type"] for f in report["findings"]], ["tar", "gzip"])
+        tar_f, gzip_f = report["findings"]
+        self.assertEqual(tar_f["status"], "truncated", tar_f["reason"])
+        self.assertEqual(tar_f["error_code"], "truncated")
+        self.assertEqual(tar_f["compressed_size"], members_end)
+        self.assertEqual(tar_f["files_written"], 2)
+        self.assertEqual(gzip_f["status"], "extracted", gzip_f["reason"])
+        self.assertEqual(gzip_f["offset"], members_end + 1200)
+        self.assertEqual(gzip_f["files_written"], 1)
+        self.assertEqual(report["summary"]["files_written"], 3)
+        tar_files = {
+            e["output_path"].split("/", 1)[1]: (out / e["output_path"]).read_bytes()
+            for e in report["files"]
+            if e["finding"] == tar_f["id"]
+        }
+        self.assertEqual(tar_files, {"first.bin": b"F" * 1000, "second.bin": b"S" * 2000})
+        gzip_entry = next(e for e in report["files"] if e["finding"] == gzip_f["id"])
+        self.assertEqual((out / gzip_entry["output_path"]).read_bytes(), following)
         self.assert_no_temp_files()
 
     def test_tar_corrupt_header_mid_archive_is_error(self) -> None:

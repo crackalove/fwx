@@ -19,6 +19,7 @@ TAR_MAGIC_OFFSET = 257
 ISO_PVD_MAGIC_OFFSET = 0x8001  # byte 1 of sector 16
 GZIP_OS_CODES = frozenset(range(14)) | {19, 255}
 PDF_VERSIONS = tuple(b"1.%d" % d for d in range(8)) + (b"2.0",)
+PDF_EOF_SEARCH_WINDOW = 16 * 1024 * 1024
 SQUASHFS_COMPRESSION = {
     1: "gzip",
     2: "lzma",
@@ -56,10 +57,9 @@ def parse_gzip_header(view: FileView, pos: int) -> Validation:
         return None
     if len(head) < 10:
         return Validation("truncated", "gzip fixed header truncated")
-    if head[8] not in (0, 2, 4):
-        return None
-    if head[9] not in GZIP_OS_CODES:
-        return None
+    # XFL and OS are informational; real-world encoders emit non-standard
+    # values, so they are not used as rejection gates. Reserved flag bits,
+    # optional-field bounds and the deflate block type still filter noise.
     idx = pos + 10
     fields: Dict[str, Any] = {
         "flags": flags,
@@ -898,19 +898,21 @@ def validate_pdf(view: FileView, pos: int) -> Optional[Validation]:
         return Validation("truncated", "PDF header line terminator missing")
     if head[idx] not in (0x0A, 0x0D):
         return None
-    eof = view.find(b"%%EOF", pos + idx, view.size)
+    search_start = pos + idx
+    window_end = min(view.size, search_start + PDF_EOF_SEARCH_WINDOW)
+    eof = view.find(b"%%EOF", search_start, window_end)
     if eof < 0:
         # A real but truncated PDF has some body structure; a bare header in
         # prose does not and should not produce a finding.
-        body = view.find(b" obj", pos + idx, min(view.size, pos + idx + 1024 * 1024))
+        body = view.find(b" obj", search_start, window_end)
         if body < 0:
-            body = view.find(b"xref", pos + idx, min(view.size, pos + idx + 1024 * 1024))
+            body = view.find(b"xref", search_start, window_end)
         if body >= 0:
             return Validation("truncated", "PDF header present but %%EOF is missing")
         return None
-    body = view.find(b" obj", pos + idx, eof)
+    body = view.find(b" obj", search_start, eof)
     if body < 0:
-        body = view.find(b"xref", pos + idx, eof)
+        body = view.find(b"xref", search_start, eof)
     if body < 0 and eof - pos < 64:
         return None
     return Validation(

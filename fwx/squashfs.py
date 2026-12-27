@@ -630,7 +630,6 @@ def extract_squashfs(view: FileView, start: int, sink: FindingSink) -> None:
                     res.skipped += 1
                     res.warn("non-regular inode skipped: %s" % sanitize_text(path_display, 160))
                     continue
-                sink.budget.precheck_size(child.file_size)
                 chunks = reader.file_chunks(child, sink)
                 try:
                     artifact = sink.write_file(dir_parts + [display_name], chunks)

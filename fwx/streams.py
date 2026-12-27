@@ -147,7 +147,8 @@ def _xz_chunks(
             probe += 4
         if probe >= view.size:
             break
-        if validate_xz(view, probe).status != "ok":
+        nxt = validate_xz(view, probe)
+        if nxt is None or nxt.status != "ok":
             break
         pos = probe
 
@@ -202,14 +203,14 @@ def _bz2_chunks(
 
 
 PROBE_MAX_OUTPUT = 128 * 1024 * 1024
-PROBE_MAX_MEMBERS = 4096
+PROBE_MAX_MEMBERS = 65536
 
 
 def probe_stream_extent(
     view: FileView,
     start: int,
     kind: str,
-    max_output: int = PROBE_MAX_OUTPUT,
+    max_output: Optional[int] = None,
 ) -> Optional[int]:
     """Return the exact end offset of a logical stream (all members).
 
@@ -218,14 +219,15 @@ def probe_stream_extent(
     discarded and bounded; None means unknown/corrupt/over the probe budget.
     """
 
+    if max_output is None:
+        max_output = PROBE_MAX_OUTPUT
     pos = start
     first = True
-    skip_header_check = False
     total_output = 0
     members = 0
     try:
         while True:
-            if not first and not skip_header_check:
+            if not first:
                 if kind == "gzip":
                     parsed = parse_gzip_header(view, pos)
                     if parsed is None or parsed.status != "ok":
@@ -260,7 +262,6 @@ def probe_stream_extent(
             pos = member_end
             members += 1
             first = False
-            skip_header_check = False
             if kind == "xz":
                 probe = pos
                 while (
@@ -272,7 +273,6 @@ def probe_stream_extent(
                     nxt = validate_xz(view, probe)
                     if nxt is not None and nxt.status == "ok":
                         pos = probe
-                        skip_header_check = True
                         continue
                 break
         return pos
@@ -478,12 +478,120 @@ def find_zip_bounds(view: FileView, start: int) -> Optional[ZipBounds]:
     return None
 
 
+def zip_local_extent(view: FileView, start: int) -> Optional[int]:
+    """Best-effort span of sequential ZIP local records when no EOCD exists.
+
+    Used only for de-duplication of interior ``PK\x03\\x04`` headers in a
+    truncated archive. Records with data descriptors (unknown compressed size)
+    stop the walk conservatively.
+    """
+
+    pos = start
+    last = start
+    while pos + 30 <= view.size:
+        head = view.read_at(pos, 30)
+        if len(head) < 30 or head[:4] != b"PK\x03\x04":
+            break
+        try:
+            (
+                _sig,
+                version,
+                flags,
+                method,
+                _mtime,
+                _mdate,
+                _crc,
+                csize,
+                _usize,
+                name_len,
+                extra_len,
+            ) = struct.unpack("<4sHHHHHIIIHH", head)
+        except struct.error:
+            break
+        if version < 10 or version > 63 or flags & 0xE000:
+            break
+        if method not in ZIP_SUPPORTED_METHODS or not (1 <= name_len <= 4096):
+            break
+        header_end = pos + 30 + name_len + extra_len
+        if header_end > view.size:
+            last = view.size
+            break
+        last = header_end
+        if flags & 0x0800:
+            raw_name = view.read_at(pos + 30, name_len)
+            try:
+                raw_name.decode("utf-8")
+            except UnicodeDecodeError:
+                break
+        if flags & 0x08:
+            # Data descriptor: the local header does not carry the compressed
+            # size, so the next record cannot be located reliably.
+            break
+        data_end = header_end + csize
+        if data_end > view.size:
+            last = view.size
+            break
+        last = data_end
+        if view.read_at(data_end, 4) == b"PK\x03\x04":
+            pos = data_end
+            continue
+        break
+    return last if last > start else None
+
+
 def _file_chunks(handle: Any, size: int = COPY_CHUNK) -> Iterator[bytes]:
     while True:
         data = handle.read(size)
         if not data:
             break
         yield data
+
+
+def _zip_entry_chunks(
+    handle: Any, name: str, expected_size: int
+) -> Iterator[bytes]:
+    """Read a ZIP entry, converting codec errors into finding-level errors.
+
+    Keeping this inside the generator means OutputWriter errors (disk full,
+    limits) raised outside ``handle.read`` are not misclassified as corrupt
+    ZIP data.
+    """
+
+    display = sanitize_text(name, 120)
+    written = 0
+    while True:
+        try:
+            data = handle.read(COPY_CHUNK)
+        except lzma.LZMAError as exc:
+            raise ExtractionError("ZIP entry %s LZMA error: %s" % (display, exc))
+        except zlib.error as exc:
+            raise ExtractionError("ZIP entry %s deflate error: %s" % (display, exc))
+        except zipfile.BadZipFile as exc:
+            message = str(exc)
+            if "crc" in message.lower():
+                raise ExtractionError("ZIP entry %s: %s" % (display, exc))
+            raise TruncatedError("ZIP entry %s is truncated: %s" % (display, exc))
+        except EOFError as exc:
+            raise TruncatedError("ZIP entry %s is truncated: %s" % (display, exc))
+        except NotImplementedError as exc:
+            raise UnsupportedError("ZIP entry %s: %s" % (display, exc))
+        except RuntimeError as exc:
+            raise ExtractionError("ZIP entry %s: %s" % (display, exc))
+        except OSError as exc:
+            raise ExtractionError("ZIP entry %s decompression error: %s" % (display, exc))
+        if not data:
+            break
+        written += len(data)
+        if written > expected_size:
+            raise ExtractionError(
+                "ZIP entry %s produced more data than declared (%d > %d)"
+                % (display, written, expected_size)
+            )
+        yield data
+    if written != expected_size:
+        raise ExtractionError(
+            "ZIP entry %s size mismatch (%d != %d)" % (display, written, expected_size)
+        )
 
 
 def extract_zip(view: FileView, start: int, sink: FindingSink) -> None:
@@ -543,12 +651,8 @@ def extract_zip(view: FileView, start: int, sink: FindingSink) -> None:
             if not parts:
                 parts = ["unnamed"]
             sink.warn_path_sanitized(name, parts)
-            sink.budget.precheck_size(info.file_size)
             try:
-                with archive.open(info, "r") as source:
-                    sink.write_file(parts, _file_chunks(source))
-            except LimitExceeded:
-                raise
+                source = archive.open(info, "r")
             except RuntimeError as exc:
                 # Usually "File ... is encrypted" for a local-header flag.
                 unsupported.append(sanitize_text(name, 120))
@@ -558,17 +662,6 @@ def extract_zip(view: FileView, start: int, sink: FindingSink) -> None:
                     % (sanitize_text(name, 120), sanitize_text(exc, 160))
                 )
                 continue
-            except (zipfile.BadZipFile, EOFError) as exc:
-                text = str(exc).lower()
-                if "crc" in text:
-                    raise ExtractionError("ZIP entry %s: %s" % (sanitize_text(name, 120), exc))
-                raise TruncatedError(
-                    "ZIP entry %s is truncated: %s" % (sanitize_text(name, 120), exc)
-                )
-            except zlib.error as exc:
-                raise ExtractionError(
-                    "ZIP entry %s deflate error: %s" % (sanitize_text(name, 120), exc)
-                )
             except NotImplementedError as exc:
                 unsupported.append(sanitize_text(name, 120))
                 res.skipped += 1
@@ -577,11 +670,30 @@ def extract_zip(view: FileView, start: int, sink: FindingSink) -> None:
                     % (sanitize_text(name, 120), sanitize_text(exc, 160))
                 )
                 continue
-            except UnsupportedError:
-                raise
+            except (zipfile.BadZipFile, EOFError) as exc:
+                message = str(exc)
+                lowered = message.lower()
+                if "truncated" in lowered or "unexpected end" in lowered:
+                    raise TruncatedError(
+                        "ZIP entry %s is truncated: %s"
+                        % (sanitize_text(name, 120), message)
+                    )
+                raise ExtractionError(
+                    "ZIP entry %s: %s" % (sanitize_text(name, 120), message)
+                )
+            except (lzma.LZMAError, zlib.error, OSError) as exc:
+                raise ExtractionError(
+                    "ZIP entry %s decompression error: %s"
+                    % (sanitize_text(name, 120), exc)
+                )
             except ValueError as exc:
                 raise ExtractionError(
                     "ZIP entry %s: %s" % (sanitize_text(name, 120), exc)
+                )
+            with source:
+                sink.write_file(
+                    parts,
+                    _zip_entry_chunks(source, name, info.file_size),
                 )
 
     if unsupported:
@@ -604,8 +716,15 @@ def extract_zip(view: FileView, start: int, sink: FindingSink) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _walk_tar(view: FileView, start: int) -> Tuple[int, str, str]:
-    """Return (logical_end, status, reason); status is '', 'truncated', 'error'."""
+def _walk_tar(view: FileView, start: int) -> Tuple[int, str, str, int]:
+    """Return (logical_end, status, reason, cover_end).
+
+    status is '', 'truncated' or 'error'. cover_end is the end of the range
+    that is known to belong to complete members/end markers; it is used for
+    candidate de-duplication and deliberately stops before an incomplete
+    member's declared payload so valid containers after a fake huge size are
+    not hidden.
+    """
 
     pos = start
     zero_start = -1
@@ -614,19 +733,26 @@ def _walk_tar(view: FileView, start: int) -> Tuple[int, str, str]:
         remaining = view.size - pos
         if remaining <= 0:
             if zero_run >= 2:
-                return pos, "", ""
-            return pos, "truncated", "tar archive has no complete end-of-archive marker"
+                return pos, "", "", pos
+            cover = zero_start if zero_run == 1 else pos
+            return (
+                pos,
+                "truncated",
+                "tar archive has no complete end-of-archive marker",
+                cover,
+            )
         if remaining < 512:
             if zero_run >= 2:
                 # End-of-archive markers were already complete; the short
                 # trailing tail belongs to the outer file.
-                return pos, "", ""
+                return pos, "", "", pos
             tail = view.read_at(pos, remaining)
             if zero_run == 1 and tail.count(0) == len(tail):
                 zero_run += 1
                 pos += remaining
-                return pos, "", ""
-            return pos, "truncated", "tar archive ends with a partial block"
+                return pos, "", "", pos
+            cover = zero_start if zero_run == 1 else pos
+            return pos, "truncated", "tar archive ends with a partial block", cover
         block = view.read_at(pos, 512)
         if block == ZERO_BLOCK:
             if zero_run == 0:
@@ -637,24 +763,48 @@ def _walk_tar(view: FileView, start: int) -> Tuple[int, str, str]:
         if zero_run > 0:
             if zero_run >= 2:
                 # Trailing data after the end markers belongs to the outer file.
-                return zero_start + zero_run * 512, "", ""
-            return zero_start, "truncated", "tar archive has only one zero end block"
+                end = zero_start + zero_run * 512
+                return end, "", "", end
+            return (
+                zero_start,
+                "truncated",
+                "tar archive has only one zero end block",
+                zero_start,
+            )
         fields = _tar_header_fields(block)
         if fields is None:
             if pos == start:
-                return pos, "error", "invalid tar header"
-            return pos, "error", "invalid tar header at archive offset %d" % (pos - start)
+                return pos, "error", "invalid tar header", start
+            if block[257:262] == b"ustar":
+                # Header magic is present, so this is a damaged header rather
+                # than ordinary data after a tar without end markers.
+                return (
+                    pos,
+                    "error",
+                    "invalid tar header at archive offset %d" % (pos - start),
+                    pos,
+                )
+            # No ustar magic: treat as non-tar data following the last complete
+            # member (the archive simply lacks zero end blocks).
+            return (
+                pos,
+                "truncated",
+                "tar archive has no end-of-archive marker",
+                pos,
+            )
         size = fields["size"]
         padded = ((size + 511) // 512) * 512
         next_pos = pos + 512 + padded
         if next_pos > view.size or next_pos < pos:
-            return view.size, "truncated", "tar member data is truncated"
+            # Cover only the incomplete member's header, never its unverified
+            # declared payload (which could otherwise hide following containers).
+            return view.size, "truncated", "tar member data is truncated", pos + 512
         pos = next_pos
 
 
 def extract_tar(view: FileView, start: int, sink: FindingSink) -> None:
     res = sink.result
-    logical_end, walk_status, walk_reason = _walk_tar(view, start)
+    logical_end, walk_status, walk_reason, _cover_end = _walk_tar(view, start)
     if walk_status == "error":
         raise ExtractionError(walk_reason)
     length = logical_end - start
@@ -681,7 +831,6 @@ def extract_tar(view: FileView, start: int, sink: FindingSink) -> None:
                     if not parts:
                         parts = ["unnamed"]
                     sink.warn_path_sanitized(name, parts)
-                    sink.budget.precheck_size(member.size)
                     try:
                         source = archive.extractfile(member)
                     except (tarfile.TarError, OSError, EOFError) as exc:

@@ -159,6 +159,34 @@ class SignatureTestCase(unittest.TestCase):
                 target = next(f for f in found if f.type == expected)
                 self.assertEqual(target.status, "unsupported")
 
+    def test_gzip_nonstandard_xfl_and_os_values_are_accepted(self) -> None:
+        # XFL and OS are informational; non-standard values must not hide a
+        # structurally valid, decompressible gzip stream.
+        for index, (xfl, os_id) in enumerate(((1, 255), (0, 30), (5, 3))):
+            with self.subTest(xfl=xfl, os=os_id):
+                payload = b"nonstandard gzip header payload %d" % index
+                raw = bytearray(h.make_gzip(payload))
+                raw[8] = xfl
+                raw[9] = os_id
+                found, _ = self._find(bytes(raw), "gzip_%d.bin" % index)
+                self.assertEqual([f.type for f in found], ["gzip"])
+                self.assertEqual(found[0].status, "detected")
+                report = extract_file(
+                    str(self.root / ("gzip_%d.bin" % index)),
+                    str(self.root / ("out_gzip_%d" % index)),
+                    Limits(),
+                )
+                f = report["findings"][0]
+                self.assertEqual(f["status"], "extracted", f["reason"])
+                self.assertEqual(
+                    (
+                        self.root
+                        / ("out_gzip_%d" % index)
+                        / report["files"][0]["output_path"]
+                    ).read_bytes(),
+                    payload,
+                )
+
     def test_squashfs_validator_endianness_compression_and_corruption(self) -> None:
         node = h.sf_node(files=[{"name": "a.txt", "data": b"A" * 500}])
         for endian, magic in (("<", b"hsqs"), (">", b"sqsh")):
@@ -226,10 +254,8 @@ class SignatureTestCase(unittest.TestCase):
 
     def test_invalid_fields_rejected_as_noise(self) -> None:
         cases = [
-            # gzip: reserved flags, bad XFL, bad OS, reserved deflate block type
+            # gzip: reserved flags, reserved deflate block type
             b"\x1f\x8b\x08\x20" + b"\x00" * 20,
-            b"\x1f\x8b\x08\x00" + b"\x00" * 4 + b"\x07\x03" + b"\x00" * 20,
-            b"\x1f\x8b\x08\x00" + b"\x00" * 4 + b"\x00\xfe" + b"\x00" * 20,
             b"\x1f\x8b\x08\x00" + b"\x00" * 4 + b"\x00\x03" + b"\x07" + b"\x00" * 20,
             # xz: bad flags and bad header CRC
             b"\xfd7zXZ\x00\x01\x00\x00\x00\x00\x00" + b"\x00" * 20,

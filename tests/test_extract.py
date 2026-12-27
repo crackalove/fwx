@@ -5,9 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import struct
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
+from fwx import streams
 from fwx.extract import extract_file
 from fwx.models import Limits
 from fwx.safety import UsageError
@@ -42,7 +46,7 @@ class RecursiveExtractionTests(TempDirTestCase):
         required = {"tool", "version", "file", "size", "sha256", "findings", "tree", "limits", "summary"}
         self.assertTrue(required.issubset(report.keys()), required - set(report.keys()))
         self.assertEqual(report["tool"], "fwx")
-        self.assertEqual(report["version"], "0.1.0")
+        self.assertEqual(report["version"], "0.1.1")
         self.assertEqual(report["file"], str(input_path))
         self.assertEqual(report["size"], len(dump))
         self.assertEqual(report["sha256"], hashlib.sha256(dump).hexdigest())
@@ -176,6 +180,31 @@ class RecursiveExtractionTests(TempDirTestCase):
         out8 = self.root / ("out_%d" % self._counter)
         self.assertEqual((out8 / report8["files"][-1]["output_path"]).read_bytes(), b"core payload")
 
+    def test_probe_budget_scales_with_max_file_bytes_for_large_streams(self) -> None:
+        part1 = b"A" * (300 * 1024)
+        part2 = b"B" * (300 * 1024)
+        gz1 = h.make_gzip(part1)
+        gz2 = h.make_gzip(part2)
+        limits = Limits(
+            max_file_bytes=1024 * 1024,
+            max_total_bytes=4 * 1024 * 1024,
+            max_files=10,
+        )
+        # Force the raw probe floor far below the stream size. The probe
+        # budget used by extraction must be raised to at least max_file_bytes,
+        # otherwise the concatenated gzip would be split into two findings.
+        with mock.patch.object(streams, "PROBE_MAX_OUTPUT", 1024):
+            report = self.extract(gz1 + gz2, limits=limits, name="probe_scaled.bin")
+        self.assertEqual(len(report["findings"]), 1, report["findings"])
+        f = report["findings"][0]
+        self.assertEqual(f["type"], "gzip")
+        self.assertEqual(f["status"], "extracted", f["reason"])
+        self.assertEqual(f["compressed_size"], len(gz1) + len(gz2))
+        self.assertEqual(f["uncompressed_size"], len(part1) + len(part2))
+        self.assertEqual(report["summary"]["files_written"], 1)
+        out = self.root / ("out_%d" % self._counter)
+        self.assertEqual((out / report["files"][0]["output_path"]).read_bytes(), part1 + part2)
+
     def test_identical_copies_at_different_offsets_are_both_extracted(self) -> None:
         gz = h.make_gzip(b"copy payload")
         report = self.extract(gz + b"SPLIT" + gz, name="copies.bin")
@@ -238,6 +267,31 @@ class LimitTests(TempDirTestCase):
             sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()),
             ["0001_gzip_00000000/payload.bin"],
         )
+        self.assert_no_temp_files()
+
+    def test_fake_declared_zip_size_does_not_stop_later_findings(self) -> None:
+        archive = bytearray(
+            h.make_zip({"a.bin": b"A" * 100}, compression=zipfile.ZIP_STORED)
+        )
+        local = archive.find(b"PK\x03\x04")
+        struct.pack_into("<I", archive, local + 22, 0xFFFFFFF0)  # local uncompressed size
+        eocd = archive.rfind(b"PK\x05\x06")
+        central = struct.unpack_from("<I", archive, eocd + 16)[0]
+        struct.pack_into("<I", archive, central + 24, 0xFFFFFFF0)  # central uncompressed size
+        following = b"valid gzip after a ZIP with a fake declared size"
+        dump = bytes(archive) + b"---GAP---" + h.make_gzip(following)
+        report = self.extract(dump, name="fake_zip_size.bin")
+        out = self.root / ("out_%d" % self._counter)
+        self.assertEqual([f["type"] for f in report["findings"]], ["zip", "gzip"])
+        zip_f, gzip_f = report["findings"]
+        self.assertIn(zip_f["status"], ("error", "truncated"), zip_f["reason"])
+        self.assertNotEqual(zip_f["error_code"], "limit_exceeded")
+        self.assertEqual(zip_f["files_written"], 0)
+        self.assertEqual(gzip_f["status"], "extracted", gzip_f["reason"])
+        self.assertEqual(gzip_f["files_written"], 1)
+        self.assertIsNone(report["summary"]["limit_reached"])
+        self.assertEqual(report["summary"]["files_written"], 1)
+        self.assertEqual((out / report["files"][0]["output_path"]).read_bytes(), following)
         self.assert_no_temp_files()
 
     def test_max_file_bytes_with_archive_entry(self) -> None:

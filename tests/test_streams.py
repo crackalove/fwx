@@ -115,6 +115,40 @@ class StreamExtractionTests(TempDirTestCase):
         self.assertEqual(report3["findings"][0]["compressed_size"], len(x1))
         self.assertEqual(self.artifact_bytes(report3, out3), p1)
 
+    def test_xz_followed_by_other_data_is_extracted_without_internal_error(self) -> None:
+        payload = b"xz payload with trailing data " * 100
+        xz = h.make_xz(payload)
+        long_junk = b"TRAILING-NON-XZ-DATA-" * 4  # >= 12 bytes, invalid XZ header
+
+        report, out = self._single(xz + long_junk, name="xz_junk.bin")
+        self.assertEqual(len(report["findings"]), 1)
+        f = report["findings"][0]
+        self.assertEqual(f["status"], "extracted", f["reason"])
+        self.assertEqual(f["error_code"], "")
+        self.assertEqual(f["compressed_size"], len(xz))
+        self.assertEqual(self.artifact_bytes(report, out), payload)
+
+        second_payload = b"second xz stream in a separate candidate"
+        second = h.make_xz(second_payload)
+        mixed = xz + h.make_gzip(b"gzip after xz")
+        report2, out2 = self._single(mixed, name="xz_gzip.bin")
+        self.assertEqual([f["type"] for f in report2["findings"]], ["xz", "gzip"])
+        self.assertEqual([f["status"] for f in report2["findings"]], ["extracted", "extracted"])
+        self.assertEqual(report2["findings"][0]["compressed_size"], len(xz))
+        self.assertEqual((out2 / report2["files"][0]["output_path"]).read_bytes(), payload)
+        self.assertEqual((out2 / report2["files"][1]["output_path"]).read_bytes(), b"gzip after xz")
+
+        # Misaligned zero padding is not XZ stream padding: the first stream
+        # must still extract, and the following valid XZ stream is its own finding.
+        report3, out3 = self._single(xz + b"\x00\x00" + second, name="xz_misaligned.bin")
+        self.assertEqual([f["type"] for f in report3["findings"]], ["xz", "xz"])
+        self.assertEqual([f["status"] for f in report3["findings"]], ["extracted", "extracted"])
+        self.assertEqual(report3["findings"][0]["compressed_size"], len(xz))
+        self.assertEqual(report3["findings"][1]["offset"], len(xz) + 2)
+        self.assertEqual(report3["findings"][1]["compressed_size"], len(second))
+        outputs = sorted((out3 / e["output_path"]).read_bytes() for e in report3["files"])
+        self.assertEqual(outputs, sorted([payload, second_payload]))
+
     def test_bzip2_data_empty_and_concatenated(self) -> None:
         payload = b"bzip2 payload " * 200
         bz = h.make_bzip2(payload)

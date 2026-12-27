@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fwx.safety import (
     LimitExceeded,
@@ -193,6 +195,25 @@ class AtomicWriteTests(unittest.TestCase):
         self.assertEqual(self._temps(self.root), [])
         atomic_write_chunks(target, [b"NEW"], overwrite=True)
         self.assertEqual(target.read_bytes(), b"NEW")
+        self.assertEqual(self._temps(self.root), [])
+
+    def test_no_overwrite_fallback_without_hardlinks_never_clobbers(self) -> None:
+        target = self.root / "fallback.bin"
+
+        def deny_link(*args, **kwargs):
+            raise OSError(errno.EPERM, "hardlinks unsupported")
+
+        def forbidden_replace(*args, **kwargs):
+            raise AssertionError("os.replace must not be used without --overwrite")
+
+        with mock.patch("fwx.safety.os.link", side_effect=deny_link), mock.patch(
+            "fwx.safety.os.replace", side_effect=forbidden_replace
+        ):
+            atomic_write_chunks(target, [b"first", b"-file"], overwrite=False)
+            self.assertEqual(target.read_bytes(), b"first-file")
+            with self.assertRaises(OutputExists):
+                atomic_write_chunks(target, [b"overwrite"], overwrite=False)
+            self.assertEqual(target.read_bytes(), b"first-file")
         self.assertEqual(self._temps(self.root), [])
 
     def test_atomic_write_error_removes_temp(self) -> None:

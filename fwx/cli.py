@@ -16,6 +16,7 @@ from .safety import (
     UsageError,
     atomic_write_text,
     check_limits,
+    is_within,
     parse_size,
     sanitize_text,
 )
@@ -255,7 +256,9 @@ def _run_list(args: argparse.Namespace, limits: Limits) -> int:
     if (args.json_path or args.html_path) and not args.quiet:
         _warning("--json/--html are ignored with --list; nothing is written")
     try:
-        findings, outcome, size, digest = extract.list_findings(args.input)
+        findings, outcome, size, digest = extract.list_findings(
+            args.input, probe_max_output=extract.probe_budget_for_limits(limits)
+        )
     except UsageError as exc:
         _error(str(exc))
         return EXIT_USAGE
@@ -378,10 +381,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if err:
             _error(err)
             return EXIT_USAGE
+        if is_within(Path(args.output), Path(args.json_path)):
+            _error("JSON report path must be outside the output directory: %s" % args.json_path)
+            return EXIT_USAGE
     if args.html_path:
         err = _check_report_target(args.html_path, args.overwrite, args.input, "HTML")
         if err:
             _error(err)
+            return EXIT_USAGE
+        if is_within(Path(args.output), Path(args.html_path)):
+            _error("HTML report path must be outside the output directory: %s" % args.html_path)
             return EXIT_USAGE
 
     return _run_extract(args, limits)

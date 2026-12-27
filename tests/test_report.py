@@ -19,7 +19,7 @@ from tests.common import TempDirTestCase
 def malicious_report() -> dict:
     return {
         "tool": "fwx",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "file": "firmware\x00<script>alert(1)</script>.bin",
         "size": 1,
         "sha256": "00",

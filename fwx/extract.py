@@ -137,7 +137,23 @@ def _emit(progress: ProgressFn, message: str) -> None:
             pass
 
 
-def _filter_covered(view: FileView, candidates: List[Candidate]) -> List[Candidate]:
+def probe_budget_for_limits(limits: Limits) -> int:
+    """Output budget used while probing streams for candidate de-duplication.
+
+    It never drops below the extraction per-file limit, so any stream that
+    could actually be extracted completely is also measured completely during
+    de-duplication (preventing duplicate findings on large concatenated
+    streams). The default 128 MiB floor keeps --list bounded.
+    """
+
+    return max(streams.PROBE_MAX_OUTPUT, limits.max_file_bytes + 1)
+
+
+def _filter_covered(
+    view: FileView,
+    candidates: List[Candidate],
+    probe_max_output: Optional[int] = None,
+) -> List[Candidate]:
     """Drop candidates that lie inside a sibling archive/filesystem range.
 
     A ZIP has one local header per entry and a TAR has one ``ustar`` header per
@@ -147,6 +163,8 @@ def _filter_covered(view: FileView, candidates: List[Candidate]) -> List[Candida
     instead of as a duplicate sibling.
     """
 
+    if probe_max_output is None:
+        probe_max_output = streams.PROBE_MAX_OUTPUT
     kept: List[Candidate] = []
     covered_until = 0
     for candidate in sorted(candidates, key=lambda c: (c.offset, c.magic_offset, c.type)):
@@ -155,46 +173,77 @@ def _filter_covered(view: FileView, candidates: List[Candidate]) -> List[Candida
         kept.append(candidate)
         if candidate.status != "ok" or not candidate.extractable:
             continue
-        end: Optional[int] = None
+        size_end: Optional[int] = None
+        cover_end: Optional[int] = None
         try:
             if candidate.type == "zip":
                 bounds = streams.find_zip_bounds(view, candidate.offset)
                 if bounds is not None:
-                    end = bounds.end
+                    size_end = bounds.end
+                    cover_end = bounds.end
+                else:
+                    local_end = streams.zip_local_extent(view, candidate.offset)
+                    if local_end is not None and local_end > candidate.offset:
+                        cover_end = local_end
             elif candidate.type == "tar":
-                tar_end, walk_status, _reason = streams._walk_tar(view, candidate.offset)
-                if walk_status in ("", "truncated") and tar_end > candidate.offset:
-                    end = tar_end
+                tar_end, walk_status, _reason, tar_cover = streams._walk_tar(
+                    view, candidate.offset
+                )
+                if walk_status == "" and tar_end > candidate.offset:
+                    size_end = tar_end
+                    cover_end = tar_end
+                elif walk_status in ("truncated", "error") and tar_cover > candidate.offset:
+                    # Cover only verified complete members, never the declared
+                    # payload of an incomplete member.
+                    cover_end = tar_cover
             elif candidate.type in ("gzip", "xz", "bzip2"):
                 probed = streams.probe_stream_extent(
-                    view, candidate.offset, candidate.type
+                    view,
+                    candidate.offset,
+                    candidate.type,
+                    max_output=probe_max_output,
                 )
                 if probed is not None and probed > candidate.offset:
-                    end = probed
+                    size_end = probed
+                    cover_end = probed
             elif candidate.type in ("squashfs", "cramfs"):
                 if candidate.type == "squashfs" and candidate.fields.get(
                     "compression_id"
                 ) not in (1, 4):
                     continue
                 if candidate.container_size is not None:
-                    end = candidate.offset + candidate.container_size
+                    size_end = candidate.offset + candidate.container_size
+                    cover_end = size_end
+                elif candidate.type == "cramfs":
+                    # Old CramFS without FSID v2 has no size field; its reader
+                    # uses this same conservative limit.
+                    limit_end = candidate.offset + min(
+                        view.size - candidate.offset, 1 << 28
+                    )
+                    if limit_end > candidate.offset:
+                        cover_end = limit_end
         except Exception:
             # Extent probing is only a de-duplication optimisation; a
             # malformed candidate must never break the scan.
-            end = None
-        if end is not None and end > candidate.offset:
+            size_end = None
+            cover_end = None
+        if size_end is not None and size_end > candidate.offset:
             if candidate.container_size is None:
                 # Useful for --list: compressed span is known even though no
                 # extraction is performed. Extraction overrides this with the
                 # exact consumed size reported by the extractor.
-                candidate.container_size = end - candidate.offset
-            if end > covered_until:
-                covered_until = end
+                candidate.container_size = size_end - candidate.offset
+            if cover_end is None or size_end > cover_end:
+                cover_end = size_end
+        if cover_end is not None and cover_end > covered_until:
+            covered_until = cover_end
     return kept
 
 
 def scan_input(
-    input_path: str, max_candidates: int = MAX_SCAN_CANDIDATES
+    input_path: str,
+    max_candidates: int = MAX_SCAN_CANDIDATES,
+    probe_max_output: Optional[int] = None,
 ) -> Tuple[ScanOutcome, int, str]:
     """Scan a file without extracting anything; returns outcome, size, sha256."""
 
@@ -203,26 +252,40 @@ def scan_input(
             size = view.size
             digest = view.sha256()
             outcome = scan_view(view, max_candidates=max_candidates)
-            outcome.candidates = _filter_covered(view, outcome.candidates)
+            outcome.candidates = _filter_covered(
+                view, outcome.candidates, probe_max_output=probe_max_output
+            )
             return outcome, size, digest
     except OSError as exc:
         raise UsageError("cannot read input %s: %s" % (input_path, exc))
 
 
 def scan_file(
-    input_path: str, max_candidates: int = MAX_SCAN_CANDIDATES
+    input_path: str,
+    max_candidates: int = MAX_SCAN_CANDIDATES,
+    probe_max_output: Optional[int] = None,
 ) -> ScanOutcome:
     """Public scan-only helper (de-duplicated candidates, no extraction)."""
 
-    return scan_input(input_path, max_candidates=max_candidates)[0]
+    return scan_input(
+        input_path,
+        max_candidates=max_candidates,
+        probe_max_output=probe_max_output,
+    )[0]
 
 
 def list_findings(
-    input_path: str, max_candidates: int = MAX_SCAN_CANDIDATES
+    input_path: str,
+    max_candidates: int = MAX_SCAN_CANDIDATES,
+    probe_max_output: Optional[int] = None,
 ) -> Tuple[List[Finding], ScanOutcome, int, str]:
     """Find containers and return flat depth-1 Finding records for --list."""
 
-    outcome, size, digest = scan_input(input_path, max_candidates=max_candidates)
+    outcome, size, digest = scan_input(
+        input_path,
+        max_candidates=max_candidates,
+        probe_max_output=probe_max_output,
+    )
     findings: List[Finding] = []
     for candidate in outcome.candidates:
         finding = _make_finding(
@@ -320,8 +383,11 @@ def extract_file(
         size = view.size
         digest = view.sha256()
         _emit(progress, "scan input %s (%d bytes)" % (input_path, size))
+        probe_cap = probe_budget_for_limits(limits)
         outcome = scan_view(view, max_candidates=max_candidates)
-        outcome.candidates = _filter_covered(view, outcome.candidates)
+        outcome.candidates = _filter_covered(
+            view, outcome.candidates, probe_max_output=probe_cap
+        )
         run_warnings: List[str] = []
         if outcome.warning:
             run_warnings.append(outcome.warning)
@@ -459,7 +525,9 @@ def extract_file(
                 try:
                     child_outcome = scan_view(child_view, max_candidates=max_candidates)
                     child_outcome.candidates = _filter_covered(
-                        child_view, child_outcome.candidates
+                        child_view,
+                        child_outcome.candidates,
+                        probe_max_output=probe_cap,
                     )
                 except Exception as exc:
                     res.warn(

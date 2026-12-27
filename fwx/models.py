@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # Findings statuses produced by the extraction pipeline.
 STATUS_EXTRACTED = "extracted"

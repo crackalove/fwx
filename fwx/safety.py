@@ -12,6 +12,7 @@ import errno
 import hashlib
 import os
 import re
+import shutil
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -290,23 +291,6 @@ class Budget:
             self._trip("max-files limit exceeded (%d files)" % self.limits.max_files)
             raise LimitExceeded(self.stop_reason or "max-files limit exceeded")
 
-    def precheck_size(self, size: int) -> None:
-        """Fail early when a declared (trusted only as a hint) size cannot fit."""
-
-        self.check_file_start()
-        if size > self.limits.max_file_bytes:
-            self._trip(
-                "max-file-bytes limit exceeded (%d > %d)"
-                % (size, self.limits.max_file_bytes)
-            )
-            raise LimitExceeded(self.stop_reason or "max-file-bytes limit exceeded")
-        if self.bytes_written + size > self.limits.max_total_bytes:
-            self._trip(
-                "max-total-bytes limit exceeded (%d + %d > %d)"
-                % (self.bytes_written, size, self.limits.max_total_bytes)
-            )
-            raise LimitExceeded(self.stop_reason or "max-total-bytes limit exceeded")
-
     def note_progress(self, file_size: int) -> None:
         """Called by the writer for every chunk with the current file size."""
 
@@ -383,12 +367,49 @@ def _ensure_dirs(root_real: Path, parts: Sequence[str]) -> Path:
     return cur
 
 
+def _copy_exclusive(temp_path: Path, target: Path) -> None:
+    """No-clobber publish fallback for filesystems without hard links.
+
+    The target is created with O_CREAT|O_EXCL, so a concurrent process cannot
+    be overwritten. If copying fails the partially created target is removed.
+    """
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(target), flags, 0o644)
+    except FileExistsError:
+        raise OutputExists("output file already exists: %s" % target)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            raise OutputExists("output file already exists: %s" % target)
+        raise OutputError("cannot publish %s: %s" % (target, exc))
+    try:
+        with open(str(temp_path), "rb") as src:
+            with os.fdopen(fd, "wb") as dst:
+                fd = -1
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+                dst.flush()
+        os.unlink(str(temp_path))
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(str(target))
+        except OSError:
+            pass
+        raise
+
+
 def _publish(temp_path: Path, target: Path, overwrite: bool) -> None:
     """Publish temp_path at target without partial files.
 
     Without --overwrite the existence check and publish are combined through
-    os.link (atomic no-clobber); a portable fallback is used on filesystems
-    without hard links.
+    os.link (atomic no-clobber); a portable O_EXCL copy fallback is used on
+    filesystems without hard links. An existing target is never replaced in
+    no-overwrite mode.
     """
 
     if overwrite:
@@ -404,7 +425,7 @@ def _publish(temp_path: Path, target: Path, overwrite: bool) -> None:
         # FAT/exFAT and some network shares have no hard links.
         if target.exists() or target.is_symlink():
             raise OutputExists("output file already exists: %s" % target)
-        os.replace(str(temp_path), str(target))
+        _copy_exclusive(temp_path, target)
         return
     try:
         os.unlink(str(temp_path))

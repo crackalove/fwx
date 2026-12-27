@@ -80,7 +80,7 @@ class CliBasicsTests(CliTestCase):
 
         proc2 = self.run_cli("--version")
         self.assertEqual(proc2.returncode, 0)
-        self.assertEqual(self.out(proc2).strip(), "fwx 0.1.0")
+        self.assertEqual(self.out(proc2).strip(), "fwx 0.1.1")
         self.assertEqual(list(self.root.iterdir()), [])
 
         proc3 = self.run_cli()
@@ -147,7 +147,7 @@ class CliExtractionTests(CliTestCase):
         self.assertEqual(proc.returncode, 0, self.err(proc))
         stdout, stderr = self.out(proc), self.err(proc)
         self.assertNotIn("Traceback", stdout + stderr)
-        self.assertIn("fwx 0.1.0", stdout)
+        self.assertIn("fwx 0.1.1", stdout)
         self.assertIn("Findings:", stdout)
         self.assertIn("Files written:", stdout)
         self.assertIn("extracted", stdout)
@@ -164,7 +164,7 @@ class CliExtractionTests(CliTestCase):
         self.assertNotIn(b"\x00", html_bytes)
         report = json.loads(json_bytes.decode("utf-8"))
         self.assertEqual(report["tool"], "fwx")
-        self.assertEqual(report["version"], "0.1.0")
+        self.assertEqual(report["version"], "0.1.1")
         self.assertEqual(report["file"], str(inp))
         self.assertEqual(report["size"], len(dump))
         self.assertEqual(report["sha256"], hashlib.sha256(dump).hexdigest())
@@ -344,6 +344,15 @@ class CliErrorTests(CliTestCase):
         proc5 = self.run_cli(str(inp), "-o", "out5", "--html", str(parent_file / "report.html"))
         self.assert_clean_failure(proc5)
         self.assertFalse((self.root / "out5").exists())
+
+        # Reports inside OUTDIR could overwrite extracted artifacts (especially
+        # with --overwrite), so such paths are rejected before extraction.
+        for flag, target_name in (("--json", "out6/report.json"), ("--html", "out6/report.html")):
+            with self.subTest(flag=flag):
+                proc6 = self.run_cli(str(inp), "-o", "out6", flag, target_name, "--overwrite")
+                self.assert_clean_failure(proc6)
+                self.assertIn("outside the output directory", self.err(proc6))
+                self.assertFalse((self.root / "out6").exists())
 
     def test_existing_output_or_file_errors(self) -> None:
         inp = self.write_input(h.make_gzip(b"version one"), "one.bin")

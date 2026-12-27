@@ -272,7 +272,6 @@ def extract_cramfs(view: FileView, start: int, sink: FindingSink) -> None:
                 queue.append((de, actual_parts, depth + 1))
                 continue
             if file_type == stat.S_IFREG:
-                sink.budget.precheck_size(de["size"])
                 try:
                     artifact = sink.write_file(
                         dir_parts + [display_name],
